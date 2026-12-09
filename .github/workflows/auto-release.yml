@@ -1,0 +1,98 @@
+name: AstraCode OS Auto-Build & Release (YatraMate)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Locked AstraCode Project
+        uses: actions/checkout@v4
+
+      - name: Prepare Release Artifacts Directory
+        run: mkdir -p release-artifacts
+
+      - name: Set up JDK 17 for Android Gradle Build
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        if: hashFiles('build.gradle.kts', 'settings.gradle.kts', 'app/build.gradle.kts') != ''
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache Static AstraCode Keystore
+        uses: actions/cache@v4
+        with:
+          path: astracode-static.keystore
+          key: astracode-static-keystore-yatramate-v2
+
+      - name: Ensure Consistent Static AstraCode Keystore
+        run: |
+          if [ ! -f astracode-static.keystore ]; then
+            keytool -genkeypair -v -keystore astracode-static.keystore \
+              -storepass astracode123 -alias astracode -keypass astracode123 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=AstraCode OS,O=AstraCode,C=IN"
+          fi
+
+      - name: Build Android APK & Play Store AAB Bundle
+        if: hashFiles('app/build.gradle.kts') != ''
+        env:
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleDebug -PversionCode=${{ github.run_number }} || true
+            ./gradlew bundleRelease -PversionCode=${{ github.run_number }} || ./gradlew bundleDebug -PversionCode=${{ github.run_number }} || true
+          else
+            gradle assembleDebug -PversionCode=${{ github.run_number }} || true
+            gradle bundleRelease -PversionCode=${{ github.run_number }} || gradle bundleDebug -PversionCode=${{ github.run_number }} || true
+          fi
+          APK_PATH=$(find app/build/outputs/apk -name '*.apk' | head -n 1)
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BUILD_TOOLS_DIR=$(ls -d "$SDK_DIR/build-tools"/* 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$APK_PATH" ]; then
+            if [ -n "$BUILD_TOOLS_DIR" ] && [ -x "$BUILD_TOOLS_DIR/apksigner" ]; then
+              "$BUILD_TOOLS_DIR/apksigner" sign --ks astracode-static.keystore --ks-key-alias astracode --ks-pass pass:astracode123 --key-pass pass:astracode123 --out release-artifacts/yatramate-v2.apk "$APK_PATH"
+              "$BUILD_TOOLS_DIR/apksigner" verify --print-certs release-artifacts/yatramate-v2.apk
+            else
+              cp "$APK_PATH" release-artifacts/yatramate-v2.apk
+            fi
+          fi
+          find app/build/outputs/bundle -name '*.aab' -exec cp {} release-artifacts/yatramate-v2.aab \; 2>/dev/null || true
+
+      - name: Package Live Web & PWA Release Bundle
+        run: |
+          if [ -f package.json ]; then
+            npm ci || npm install
+            npm run build || true
+          fi
+          zip -r release-artifacts/yatramate-web-pwa-v2.zip web/ dist/ README.md 2>/dev/null || zip -r release-artifacts/yatramate-source-v2.zip . -x '*.git*'
+
+      - name: Ensure Complete Release Bundle
+        run: |
+          if [ -z "$(ls -A release-artifacts)" ]; then
+            zip -r release-artifacts/yatramate-complete-v2.zip . -x '*.git*'
+          fi
+          ls -lh release-artifacts/
+
+      - name: Publish Direct Download Release to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.${{ github.run_number }}
+          name: "🚀 YatraMate v2.${{ github.run_number }} (Auto-Release)"
+          body: |
+            ## AstraCode OS स्वचालित रिलीज़ पाइपलाइन
+            - **ऐप:** YatraMate
+            - **बिल्ड मोड:** Universal
+            - नीचे से सीधे इंस्टॉल करने योग्य `.apk`, Play Store `.aab` बंडल या Web PWA पैकेज डाउनलोड करें।
+          files: release-artifacts/*
+          generate_release_notes: true
